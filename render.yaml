@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: telegram-secretary-bot
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node index.js
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        scope: build,runtime
+      - key: DB_HOST
+        scope: build,runtime
+      - key: DB_USER
+        scope: build,runtime
+      - key: DB_PASSWORD
+        scope: build,runtime
+      - key: DB_NAME
+        scope: build,runtime
+      - key: NODE_ENV
+        value: production

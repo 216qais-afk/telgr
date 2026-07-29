@@ -1,0 +1,227 @@
+import { Context } from 'telegraf';
+import { searchTransactions } from '../services/transactionService.js';
+import { formatTransactionForDisplay, createMainMenuKeyboard } from '../utils/index.js';
+import { MESSAGES } from '../constants/index.js';
+
+export async function handleAdvancedSearch(ctx: Context) {
+  ctx.session = ctx.session || {};
+  (ctx.session as any).step = 'advanced_search_menu';
+
+  const searchMenu = `
+🔍 **البحث المتقدم**
+
+اختر معايير البحث:
+1️⃣ البحث بالرقم التسلصلي
+2️⃣ البحث بالموضوع
+3️⃣ البحث حسب النوع
+4️⃣ البحث حسب الحالة
+5️⃣ البحث المتقدم (معايير متعددة)
+6️⃣ العودة للقائمة الرئيسية
+  `.trim();
+
+  await ctx.reply(searchMenu);
+}
+
+export async function handleAdvancedSearchMenu(ctx: Context) {
+  const text = ctx.message?.text || '';
+
+  if (text.includes('رقم تسلصلي')) {
+    (ctx.session as any).step = 'search_adv_number';
+    await ctx.reply('أدخل الرقم التسلصلي (أو جزء منه):');
+  } else if (text.includes('موضوع')) {
+    (ctx.session as any).step = 'search_adv_subject';
+    await ctx.reply('أدخل الموضوع (أو جزء منه):');
+  } else if (text.includes('النوع')) {
+    (ctx.session as any).step = 'search_adv_type';
+    await ctx.reply('اختر النوع:\n1️⃣ بريد صادر\n2️⃣ بريد وارد\n3️⃣ مذكرة\n4️⃣ طلب');
+  } else if (text.includes('الحالة')) {
+    (ctx.session as any).step = 'search_adv_status';
+    await ctx.reply('اختر الحالة:\n1️⃣ جديد\n2️⃣ قيد المراجعة\n3️⃣ معلق\n4️⃣ منجز\n5️⃣ مرفوض');
+  } else if (text.includes('متعددة')) {
+    (ctx.session as any).step = 'search_adv_multi';
+    (ctx.session as any).advancedSearchFilters = {};
+    await ctx.reply('سنقوم بالبحث حسب معايير متعددة.\n\nأولاً: أدخل الموضوع (أو اكتب "تخطي"):');
+  } else if (text.includes('العودة')) {
+    const { createMainMenuKeyboard } = await import('../utils/index.js');
+    await ctx.reply('👋 العودة للقائمة الرئيسية', createMainMenuKeyboard());
+    (ctx.session as any).step = null;
+  }
+}
+
+export async function handleAdvancedSearchNumber(ctx: Context) {
+  const text = ctx.message?.text || '';
+
+  if (!text || text.length < 2) {
+    await ctx.reply('❌ الرقم غير صحيح.');
+    return;
+  }
+
+  try {
+    const results = await searchTransactions({ sequentialNumber: text });
+    await displaySearchResults(ctx, results);
+  } catch (error) {
+    console.error('خطأ في البحث:', error);
+    await ctx.reply(MESSAGES.ERROR);
+  }
+}
+
+export async function handleAdvancedSearchSubject(ctx: Context) {
+  const text = ctx.message?.text || '';
+
+  if (!text || text.length < 2) {
+    await ctx.reply('❌ الموضوع غير صحيح.');
+    return;
+  }
+
+  try {
+    const results = await searchTransactions({ subject: text });
+    await displaySearchResults(ctx, results);
+  } catch (error) {
+    console.error('خطأ في البحث:', error);
+    await ctx.reply(MESSAGES.ERROR);
+  }
+}
+
+export async function handleAdvancedSearchType(ctx: Context) {
+  const text = ctx.message?.text || '';
+
+  const typeMap: Record<string, string> = {
+    'بريد صادر': 'بريد_صادر',
+    'بريد وارد': 'بريد_وارد',
+    'مذكرة': 'مذكرة',
+    'طلب': 'طلب',
+  };
+
+  let type: string | null = null;
+  for (const [key, value] of Object.entries(typeMap)) {
+    if (text.includes(key)) {
+      type = value;
+      break;
+    }
+  }
+
+  if (!type) {
+    await ctx.reply('❌ نوع غير صحيح.');
+    return;
+  }
+
+  try {
+    const results = await searchTransactions({ transactionType: type as any });
+    await displaySearchResults(ctx, results);
+  } catch (error) {
+    console.error('خطأ في البحث:', error);
+    await ctx.reply(MESSAGES.ERROR);
+  }
+}
+
+export async function handleAdvancedSearchStatus(ctx: Context) {
+  const text = ctx.message?.text || '';
+
+  const statusMap: Record<string, string> = {
+    'جديد': 'جديد',
+    'قيد المراجعة': 'قيد_المراجعة',
+    'معلق': 'معلق',
+    'منجز': 'منجز',
+    'مرفوض': 'مرفوض',
+  };
+
+  let status: string | null = null;
+  for (const [key, value] of Object.entries(statusMap)) {
+    if (text.includes(key)) {
+      status = value;
+      break;
+    }
+  }
+
+  if (!status) {
+    await ctx.reply('❌ حالة غير صحيحة.');
+    return;
+  }
+
+  try {
+    const results = await searchTransactions({ status: status as any });
+    await displaySearchResults(ctx, results);
+  } catch (error) {
+    console.error('خطأ في البحث:', error);
+    await ctx.reply(MESSAGES.ERROR);
+  }
+}
+
+export async function handleAdvancedSearchMulti(ctx: Context) {
+  const text = ctx.message?.text || '';
+  const step = (ctx.session as any).step;
+
+  if (step === 'search_adv_multi') {
+    if (text.toLowerCase() !== 'تخطي') {
+      (ctx.session as any).advancedSearchFilters.subject = text;
+    }
+    (ctx.session as any).step = 'search_adv_multi_type';
+    await ctx.reply('اختر النوع (أو اكتب "تخطي"):\n1️⃣ بريد صادر\n2️⃣ بريد وارد\n3️⃣ مذكرة\n4️⃣ طلب');
+  } else if (step === 'search_adv_multi_type') {
+    if (text.toLowerCase() !== 'تخطي') {
+      const typeMap: Record<string, string> = {
+        'بريد صادر': 'بريد_صادر',
+        'بريد وارد': 'بريد_وارد',
+        'مذكرة': 'مذكرة',
+        'طلب': 'طلب',
+      };
+
+      for (const [key, value] of Object.entries(typeMap)) {
+        if (text.includes(key)) {
+          (ctx.session as any).advancedSearchFilters.transactionType = value;
+          break;
+        }
+      }
+    }
+    (ctx.session as any).step = 'search_adv_multi_status';
+    await ctx.reply('اختر الحالة (أو اكتب "تخطي"):\n1️⃣ جديد\n2️⃣ قيد المراجعة\n3️⃣ معلق\n4️⃣ منجز\n5️⃣ مرفوض');
+  } else if (step === 'search_adv_multi_status') {
+    if (text.toLowerCase() !== 'تخطي') {
+      const statusMap: Record<string, string> = {
+        'جديد': 'جديد',
+        'قيد المراجعة': 'قيد_المراجعة',
+        'معلق': 'معلق',
+        'منجز': 'منجز',
+        'مرفوض': 'مرفوض',
+      };
+
+      for (const [key, value] of Object.entries(statusMap)) {
+        if (text.includes(key)) {
+          (ctx.session as any).advancedSearchFilters.status = value;
+          break;
+        }
+      }
+    }
+
+    try {
+      const results = await searchTransactions((ctx.session as any).advancedSearchFilters);
+      await displaySearchResults(ctx, results);
+    } catch (error) {
+      console.error('خطأ في البحث:', error);
+      await ctx.reply(MESSAGES.ERROR);
+    }
+
+    (ctx.session as any).step = null;
+    (ctx.session as any).advancedSearchFilters = null;
+  }
+}
+
+async function displaySearchResults(ctx: Context, results: any[]) {
+  if (results.length === 0) {
+    await ctx.reply(MESSAGES.NO_RESULTS);
+    return;
+  }
+
+  let message = `✅ تم العثور على ${results.length} نتيجة:\n\n`;
+
+  results.forEach((transaction, index) => {
+    message += `${index + 1}. **${transaction.sequential_number}**\n`;
+    message += `   📌 ${transaction.subject}\n`;
+    message += `   🏷️ ${transaction.transaction_type} | 🔔 ${transaction.status}\n\n`;
+  });
+
+  await ctx.reply(message, { parse_mode: 'Markdown' });
+
+  // عرض خيارات إضافية
+  await ctx.reply('اختر معاملة لعرض التفاصيل (أدخل الرقم التسلصلي):');
+}
