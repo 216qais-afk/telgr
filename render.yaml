@@ -1,20 +1,21 @@
 services:
-  - type: web
+  - type: web_service
     name: telegram-secretary-bot
     env: node
     plan: free
     buildCommand: npm install
     startCommand: node index.js
+    region: singapore
     envVars:
       - key: TELEGRAM_BOT_TOKEN
-        scope: build,runtime
+        value: 8785428066:AAH7pI0Oj1end-cdU9s-BcxmM4BuD4twJYg
       - key: DB_HOST
-        scope: build,runtime
+        value: localhost
       - key: DB_USER
-        scope: build,runtime
+        value: secretary
       - key: DB_PASSWORD
-        scope: build,runtime
+        value: secretary123
       - key: DB_NAME
-        scope: build,runtime
+        value: secretary_bot
       - key: NODE_ENV
         value: production
