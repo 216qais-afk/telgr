@@ -1,9 +1,10 @@
 import dotenv from 'dotenv';
 import { Telegraf, session } from 'telegraf';
-import mysql from 'mysql2/promise';
+import Database from 'better-sqlite3';
 import XLSX from 'xlsx';
 import fs from 'fs';
 import path from 'path';
+import http from 'http';
 import { fileURLToPath } from 'url';
 
 dotenv.config();
@@ -11,77 +12,128 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
-const bot = new Telegraf(BOT_TOKEN);
+const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '8785428066:AAH7pI0Oj1end-cdU9s-BcxmM4BuD4twJYg';
+const PORT = process.env.PORT || 3000;
+const RENDER_URL = process.env.RENDER_EXTERNAL_URL || '';
 
-let db = null;
+// ───────────── HTTP Health Server ─────────────
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain' });
+  res.end('Bot is running!');
+});
+server.listen(PORT, () => console.log(`Health server on port ${PORT}`));
 
-// إعداد قاعدة البيانات
-async function initDB() {
-  try {
-    const connection = await mysql.createConnection({
-      host: process.env.DB_HOST || 'localhost',
-      user: process.env.DB_USER || 'root',
-      password: process.env.DB_PASSWORD || '',
-      database: process.env.DB_NAME || 'secretary_bot',
-    });
-    db = connection;
-    console.log('✅ تم الاتصال بقاعدة البيانات بنجاح');
-    return connection;
-  } catch (error) {
-    console.error('❌ خطأ في الاتصال بقاعدة البيانات:', error.message);
-    throw error;
+// ───────────── Self-ping keep-alive ─────────────
+setInterval(() => {
+  if (RENDER_URL) {
+    import('https').then(https => {
+      https.get(RENDER_URL, () => {}).on('error', () => {});
+    }).catch(() => {});
   }
-}
+}, 300000);
 
-// Middleware للجلسة
+// ───────────── SQLite Database ─────────────
+const db = new Database('./secretary.db');
+db.pragma('journal_mode = WAL');
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    telegram_id TEXT NOT NULL UNIQUE,
+    first_name TEXT,
+    username TEXT,
+    is_admin INTEGER DEFAULT 0,
+    created_at TEXT DEFAULT (datetime('now'))
+  );
+  CREATE TABLE IF NOT EXISTS transactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sequential_number TEXT NOT NULL UNIQUE,
+    transaction_type TEXT NOT NULL,
+    date TEXT DEFAULT (datetime('now')),
+    subject TEXT NOT NULL,
+    status TEXT DEFAULT 'جديد',
+    notes TEXT,
+    user_id TEXT NOT NULL,
+    pdf_file_id TEXT,
+    created_at TEXT DEFAULT (datetime('now'))
+  );
+  CREATE TABLE IF NOT EXISTS uploaded_files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id TEXT NOT NULL,
+    file_name TEXT,
+    transaction_id INTEGER,
+    user_id TEXT NOT NULL,
+    uploaded_at TEXT DEFAULT (datetime('now'))
+  );
+`);
+
+// ───────────── Prepared Statements ─────────────
+const stmts = {
+  insertUser: db.prepare('INSERT OR IGNORE INTO users (telegram_id, first_name, username) VALUES (?, ?, ?)'),
+  insertTx: db.prepare('INSERT INTO transactions (sequential_number, transaction_type, subject, status, user_id) VALUES (?, ?, ?, ?, ?)'),
+  searchByNum: db.prepare("SELECT * FROM transactions WHERE sequential_number LIKE ? ORDER BY date DESC LIMIT 20"),
+  searchBySubject: db.prepare("SELECT * FROM transactions WHERE subject LIKE ? ORDER BY date DESC LIMIT 20"),
+  getAllTx: db.prepare("SELECT * FROM transactions WHERE user_id = ? ORDER BY date DESC LIMIT 50"),
+  getByType: db.prepare("SELECT * FROM transactions WHERE user_id = ? AND transaction_type = ? ORDER BY date DESC LIMIT 50"),
+  getByStatus: db.prepare("SELECT * FROM transactions WHERE user_id = ? AND status = ? ORDER BY date DESC LIMIT 50"),
+  countByType: db.prepare("SELECT transaction_type, COUNT(*) as cnt FROM transactions WHERE user_id = ? GROUP BY transaction_type"),
+  countByStatus: db.prepare("SELECT status, COUNT(*) as cnt FROM transactions WHERE user_id = ? GROUP BY status"),
+  totalCount: db.prepare("SELECT COUNT(*) as cnt FROM transactions WHERE user_id = ?"),
+  updateStatus: db.prepare("UPDATE transactions SET status = ? WHERE id = ? AND user_id = ?"),
+  deleteTx: db.prepare("DELETE FROM transactions WHERE id = ? AND user_id = ?"),
+  getTxById: db.prepare("SELECT * FROM transactions WHERE id = ? AND user_id = ?"),
+};
+
+// ───────────── Bot Setup ─────────────
+const bot = new Telegraf(BOT_TOKEN);
 bot.use(session());
 
-// أمر البدء
-bot.start(async (ctx) => {
-  const userId = ctx.from.id;
-  
-  try {
-    await db.execute(
-      'INSERT IGNORE INTO users (telegram_id, first_name, username) VALUES (?, ?, ?)',
-      [userId.toString(), ctx.from.first_name, ctx.from.username || '']
-    );
-  } catch (error) {
-    console.error('خطأ في إضافة المستخدم:', error);
-  }
+const mainKeyboard = {
+  reply_markup: {
+    keyboard: [
+      ['➕ إضافة معاملة', '🔍 البحث'],
+      ['📋 السجلات', '📊 تصدير'],
+      ['📈 إحصائيات', '❓ مساعدة'],
+    ],
+    resize_keyboard: true,
+  },
+};
 
-  const mainMenu = `
-👋 مرحباً بك في بوت إدارة السكرتارية!
+// ───────────── /start ─────────────
+bot.start((ctx) => {
+  const uid = ctx.from.id.toString();
+  stmts.insertUser.run(uid, ctx.from.first_name, ctx.from.username || '');
 
-اختر من القائمة أدناه:
-
-1️⃣ ➕ إضافة معاملة جديدة
-2️⃣🔍 البحث عن معاملة
-3️⃣ 📋 عرض السجلات
-4️⃣ 📊 تصدير إلى Excel
-5️⃣ ⚙️ الإعدادات
-  `.trim();
-
-  await ctx.reply(mainMenu, {
-    reply_markup: {
-      keyboard: [
-        ['➕ إضافة معاملة', '🔍 البحث'],
-        ['📋 السجلات', '📊 تصدير'],
-        ['⚙️ الإعدادات', '❓ مساعدة'],
-      ],
-      resize_keyboard: true,
-      one_time_keyboard: false,
-    },
-  });
+  ctx.reply(
+    `👋 مرحباً ${ctx.from.first_name}!\n\nأنا بوت إدارة السكرتارية.\nاختر من القائمة أدناه:`,
+    mainKeyboard
+  );
 });
 
-// معالج الرسائل النصية
+// ───────────── /help ─────────────
+bot.help((ctx) => {
+  ctx.reply(
+    '📖 الأوامر المتاحة:\n\n' +
+    '➕ إضافة معاملة - إضافة معاملة جديدة\n' +
+    '🔍 البحث - البحث عن معاملة\n' +
+    '📋 السجلات - عرض السجلات\n' +
+    '📊 تصدير - تصدير إلى Excel\n' +
+    '📈 إحصائيات - عرض الإحصائيات\n' +
+    '❓ مساعدة - عرض هذه الرسالة',
+    mainKeyboard
+  );
+});
+
+// ───────────── Text Handler ─────────────
 bot.on('text', async (ctx) => {
   const text = ctx.message.text;
+  const uid = ctx.from.id.toString();
+  if (!ctx.session) ctx.session = {};
 
-  if (text.includes('إضافة معاملة')) {
-    ctx.session.step = 'select_type';
-    await ctx.reply('اختر نوع المعاملة:', {
+  // ── إضافة معاملة ──
+  if (text.includes('إضافة معاملة') || text === '➕ إضافة معاملة') {
+    ctx.session = { step: 'select_type' };
+    return ctx.reply('اختر نوع المعاملة:', {
       reply_markup: {
         keyboard: [
           ['📤 بريد صادر', '📥 بريد وارد'],
@@ -91,126 +143,128 @@ bot.on('text', async (ctx) => {
         resize_keyboard: true,
       },
     });
-  } else if (text.includes('البحث')) {
-    ctx.session.step = 'search_method';
-    await ctx.reply('اختر طريقة البحث:', {
+  }
+
+  // ── بحث ──
+  if (text.includes('البحث') || text === '🔍 البحث') {
+    ctx.session = { step: 'search_method' };
+    return ctx.reply('اختر طريقة البحث:', {
       reply_markup: {
         keyboard: [
-          ['🔢 بالرقم التسلصلي'],
-          ['📌 بالموضوع'],
+          ['🔢 بحث بالرقم', '📝 بحث بالموضوع'],
           ['🔙 عودة'],
         ],
         resize_keyboard: true,
       },
     });
-  } else if (text.includes('السجلات')) {
+  }
+
+  // ── السجلات ──
+  if (text.includes('السجلات') || text === '📋 السجلات') {
+    ctx.session = { step: 'records_filter' };
+    return ctx.reply('اختر طريقة العرض:', {
+      reply_markup: {
+        keyboard: [
+          ['📋 كل السجلات', '📤 بريد صادر فقط'],
+          ['📥 بريد وارد فقط', '📝 مذكرات فقط'],
+          ['❓ طلبات فقط', '🔙 عودة'],
+        ],
+        resize_keyboard: true,
+      },
+    });
+  }
+
+  // ── تصدير ──
+  if (text.includes('تصدير') || text === '📊 تصدير') {
     try {
-      const [rows] = await db.execute('SELECT * FROM transactions LIMIT 10');
-      if (rows.length === 0) {
-        await ctx.reply('❌ لا توجد معاملات حتى الآن.');
-        return;
-      }
+      const rows = stmts.getAllTx.all(uid);
+      if (rows.length === 0) return ctx.reply('لا توجد سجلات للتصدير.', mainKeyboard);
 
-      let message = `📋 **السجلات** (${rows.length} معاملة)\n\n`;
-      rows.forEach((t, i) => {
-        message += `${i + 1}. **${t.sequential_number}** - ${t.subject}\n`;
-        message += `   🏷️ ${t.transaction_type} | 🔔 ${t.status}\n\n`;
-      });
-
-      await ctx.reply(message, { parse_mode: 'Markdown' });
-    } catch (error) {
-      console.error('خطأ:', error);
-      await ctx.reply('❌ حدث خطأ في عرض السجلات.');
-    }
-  } else if (text.includes('تصدير')) {
-    try {
-      const [rows] = await db.execute('SELECT * FROM transactions');
-      if (rows.length === 0) {
-        await ctx.reply('❌ لا توجد معاملات للتصدير.');
-        return;
-      }
-
-      const data = rows.map((t) => ({
-        'الرقم': t.sequential_number,
-        'النوع': t.transaction_type,
-        'الموضوع': t.subject,
-        'الحالة': t.status,
-        'التاريخ': new Date(t.date).toLocaleDateString('ar-SA'),
+      const data = rows.map(r => ({
+        'الرقم': r.sequential_number,
+        'النوع': r.transaction_type,
+        'الموضوع': r.subject,
+        'الحالة': r.status,
+        'التاريخ': r.date,
       }));
 
-      const ws = XLSX.utils.json_to_sheet(data);
       const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, 'المعاملات');
-
-      const filePath = path.join('/tmp', `معاملات_${Date.now()}.xlsx`);
+      const ws = XLSX.utils.json_to_sheet(data);
+      XLSX.utils.book_append_sheet(wb, ws, 'السجلات');
+      const filePath = path.join(__dirname, `export_${uid}.xlsx`);
       XLSX.writeFile(wb, filePath);
 
-      await ctx.replyWithDocument(
-        { source: fs.createReadStream(filePath) },
-        { caption: `✅ تم تصدير ${rows.length} معاملة بنجاح!` }
-      );
-
-      setTimeout(() => {
-        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-      }, 5000);
-    } catch (error) {
-      console.error('خطأ:', error);
-      await ctx.reply('❌ حدث خطأ في التصدير.');
+      await ctx.replyWithDocument({ source: filePath, filename: 'سجلات_المعاملات.xlsx' });
+      fs.unlinkSync(filePath);
+      return ctx.reply('✅ تم التصدير بنجاح!', mainKeyboard);
+    } catch (e) {
+      console.error(e);
+      return ctx.reply('❌ حدث خطأ في التصدير.', mainKeyboard);
     }
-  } else if (text.includes('مساعدة')) {
-    const help = `
-📚 **مساعدة البوت**
+  }
 
-**الأوامر الرئيسية:**
-/start - بدء البوت
-/menu - القائمة الرئيسية
-/help - هذه المساعدة
+  // ── إحصائيات ──
+  if (text.includes('إحصائيات') || text === '📈 إحصائيات') {
+    const total = stmts.totalCount.get(uid);
+    const byType = stmts.countByType.all(uid);
+    const byStatus = stmts.countByStatus.all(uid);
 
-**الميزات:**
-✅ إضافة معاملات جديدة
-✅ البحث عن المعاملات
-✅ عرض السجلات
-✅ تصدير إلى Excel
-✅ إحصائيات شاملة
+    let msg = `📈 إحصائيات المعاملات:\n\n📊 الإجمالي: ${total.cnt}\n\n`;
+    msg += '📂 حسب النوع:\n';
+    byType.forEach(r => { msg += `  • ${r.transaction_type}: ${r.cnt}\n`; });
+    msg += '\n🔔 حسب الحالة:\n';
+    byStatus.forEach(r => { msg += `  • ${r.status}: ${r.cnt}\n`; });
 
-**نصائح:**
-- استخدم أرقام تسلصلية منتظمة
-- أضف ملاحظات واضحة
-- حدّث الحالة بانتظام
-    `.trim();
-    await ctx.reply(help, { parse_mode: 'Markdown' });
-  } else if (ctx.session.step === 'select_type') {
+    return ctx.reply(msg, mainKeyboard);
+  }
+
+  // ── مساعدة ──
+  if (text.includes('مساعدة') || text === '❓ مساعدة') {
+    return ctx.reply(
+      '📖 كيفية الاستخدام:\n\n' +
+      '1️⃣ اضغط "إضافة معاملة" لإضافة معاملة جديدة\n' +
+      '2️⃣ اختر نوع المعاملة\n' +
+      '3️⃣ أدخل الرقم التسلسلي والموضوع والحالة\n' +
+      '4️⃣ استخدم "البحث" للبحث عن معاملات\n' +
+      '5️⃣ استخدم "تصدير" لتصدير البيانات إلى Excel',
+      mainKeyboard
+    );
+  }
+
+  // ── عودة ──
+  if (text.includes('عودة') || text === '🔙 عودة') {
+    ctx.session = {};
+    return ctx.reply('القائمة الرئيسية:', mainKeyboard);
+  }
+
+  // ── خطوات إضافة معاملة ──
+  if (ctx.session.step === 'select_type') {
     const typeMap = {
       'بريد صادر': 'بريد_صادر',
       'بريد وارد': 'بريد_وارد',
       'مذكرة': 'مذكرة',
       'طلب': 'طلب',
     };
-
     let type = null;
     for (const [key, value] of Object.entries(typeMap)) {
-      if (text.includes(key)) {
-        type = value;
-        break;
-      }
+      if (text.includes(key)) { type = value; break; }
     }
-
-    if (!type) {
-      await ctx.reply('❌ نوع غير صحيح.');
-      return;
-    }
-
+    if (!type) return ctx.reply('❌ نوع غير صحيح. اختر من القائمة.');
     ctx.session.transactionType = type;
     ctx.session.step = 'enter_number';
-    await ctx.reply('أدخل الرقم التسلصلي (مثال: 2025-0001):');
-  } else if (ctx.session.step === 'enter_number') {
-    ctx.session.sequentialNumber = text;
+    return ctx.reply('أدخل الرقم التسلسلي (مثال: 2026-0001):');
+  }
+
+  if (ctx.session.step === 'enter_number') {
+    ctx.session.sequentialNumber = text.trim();
     ctx.session.step = 'enter_subject';
-    await ctx.reply('أدخل الموضوع:');
-  } else if (ctx.session.step === 'enter_subject') {
-    ctx.session.subject = text;
+    return ctx.reply('أدخل الموضوع:');
+  }
+
+  if (ctx.session.step === 'enter_subject') {
+    ctx.session.subject = text.trim();
     ctx.session.step = 'enter_status';
-    await ctx.reply('اختر الحالة:', {
+    return ctx.reply('اختر الحالة:', {
       reply_markup: {
         keyboard: [
           ['🆕 جديد', '👀 قيد المراجعة'],
@@ -220,7 +274,9 @@ bot.on('text', async (ctx) => {
         resize_keyboard: true,
       },
     });
-  } else if (ctx.session.step === 'enter_status') {
+  }
+
+  if (ctx.session.step === 'enter_status') {
     const statusMap = {
       'جديد': 'جديد',
       'قيد المراجعة': 'قيد_المراجعة',
@@ -228,116 +284,103 @@ bot.on('text', async (ctx) => {
       'منجز': 'منجز',
       'مرفوض': 'مرفوض',
     };
-
     let status = null;
     for (const [key, value] of Object.entries(statusMap)) {
-      if (text.includes(key)) {
-        status = value;
-        break;
-      }
+      if (text.includes(key)) { status = value; break; }
     }
-
-    if (!status) {
-      await ctx.reply('❌ حالة غير صحيحة.');
-      return;
-    }
+    if (!status) return ctx.reply('❌ حالة غير صحيحة. اختر من القائمة.');
 
     try {
-      const userId = ctx.from.id.toString();
-      await db.execute(
-        'INSERT INTO transactions (sequential_number, transaction_type, subject, status, user_id) VALUES (?, ?, ?, ?, ?)',
-        [ctx.session.sequentialNumber, ctx.session.transactionType, ctx.session.subject, status, userId]
-      );
-
-      await ctx.reply(`✅ تم إضافة المعاملة بنجاح!\n\nالرقم: ${ctx.session.sequentialNumber}`, {
-        reply_markup: {
-          keyboard: [
-            ['➕ إضافة معاملة', '🔍 البحث'],
-            ['📋 السجلات', '📊 تصدير'],
-            ['⚙️ الإعدادات', '❓ مساعدة'],
-          ],
-          resize_keyboard: true,
-        },
-      });
-
+      stmts.insertTx.run(ctx.session.sequentialNumber, ctx.session.transactionType, ctx.session.subject, status, uid);
       ctx.session = {};
-    } catch (error) {
-      console.error('خطأ في إضافة المعاملة:', error);
-      await ctx.reply('❌ حدث خطأ في إضافة المعاملة.');
+      return ctx.reply(`✅ تم إضافة المعاملة بنجاح!\n\nالرقم: ${ctx.session?.sequentialNumber || text}`, mainKeyboard);
+    } catch (e) {
+      console.error(e);
+      ctx.session = {};
+      if (e.message.includes('UNIQUE')) {
+        return ctx.reply('❌ هذا الرقم التسلسلي موجود مسبقاً. جرب رقماً آخر.', mainKeyboard);
+      }
+      return ctx.reply('❌ حدث خطأ في إضافة المعاملة.', mainKeyboard);
     }
-  } else if (ctx.session.step === 'search_method') {
+  }
+
+  // ── خطوات البحث ──
+  if (ctx.session.step === 'search_method') {
     if (text.includes('رقم')) {
       ctx.session.step = 'search_number';
-      await ctx.reply('أدخل الرقم التسلصلي:');
-    } else if (text.includes('موضوع')) {
+      return ctx.reply('أدخل الرقم التسلسلي:');
+    }
+    if (text.includes('موضوع')) {
       ctx.session.step = 'search_subject';
-      await ctx.reply('أدخل الموضوع:');
+      return ctx.reply('أدخل كلمة البحث:');
     }
-  } else if (ctx.session.step === 'search_number') {
-    try {
-      const [rows] = await db.execute('SELECT * FROM transactions WHERE sequential_number LIKE ?', [`%${text}%`]);
-      if (rows.length === 0) {
-        await ctx.reply('❌ لم يتم العثور على نتائج.');
-        return;
-      }
+    return ctx.reply('اختر طريقة البحث من القائمة.');
+  }
 
-      let message = `✅ تم العثور على ${rows.length} نتيجة:\n\n`;
-      rows.forEach((t, i) => {
-        message += `${i + 1}. **${t.sequential_number}**\n`;
-        message += `   📌 ${t.subject}\n`;
-        message += `   🏷️ ${t.transaction_type} | 🔔 ${t.status}\n\n`;
-      });
+  if (ctx.session.step === 'search_number') {
+    const rows = stmts.searchByNum.all(`%${text.trim()}%`);
+    ctx.session = {};
+    if (rows.length === 0) return ctx.reply('❌ لم يتم العثور على نتائج.', mainKeyboard);
+    let msg = `✅ تم العثور على ${rows.length} نتيجة:\n\n`;
+    rows.forEach((t, i) => {
+      msg += `${i + 1}. ${t.sequential_number}\n   📌 ${t.subject}\n   🏷️ ${t.transaction_type} | 🔔 ${t.status}\n\n`;
+    });
+    return ctx.reply(msg, mainKeyboard);
+  }
 
-      await ctx.reply(message, { parse_mode: 'Markdown' });
-      ctx.session = {};
-    } catch (error) {
-      console.error('خطأ في البحث:', error);
-      await ctx.reply('❌ حدث خطأ في البحث.');
+  if (ctx.session.step === 'search_subject') {
+    const rows = stmts.searchBySubject.all(`%${text.trim()}%`);
+    ctx.session = {};
+    if (rows.length === 0) return ctx.reply('❌ لم يتم العثور على نتائج.', mainKeyboard);
+    let msg = `✅ تم العثور على ${rows.length} نتيجة:\n\n`;
+    rows.forEach((t, i) => {
+      msg += `${i + 1}. ${t.sequential_number}\n   📌 ${t.subject}\n   🏷️ ${t.transaction_type} | 🔔 ${t.status}\n\n`;
+    });
+    return ctx.reply(msg, mainKeyboard);
+  }
+
+  // ── خطوات السجلات ──
+  if (ctx.session.step === 'records_filter') {
+    let rows;
+    if (text.includes('كل السجلات')) {
+      rows = stmts.getAllTx.all(uid);
+    } else if (text.includes('بريد صادر')) {
+      rows = stmts.getByType.all(uid, 'بريد_صادر');
+    } else if (text.includes('بريد وارد')) {
+      rows = stmts.getByType.all(uid, 'بريد_وارد');
+    } else if (text.includes('مذكرات')) {
+      rows = stmts.getByType.all(uid, 'مذكرة');
+    } else if (text.includes('طلبات')) {
+      rows = stmts.getByType.all(uid, 'طلب');
+    } else {
+      return ctx.reply('اختر من القائمة.');
     }
-  } else if (ctx.session.step === 'search_subject') {
-    try {
-      const [rows] = await db.execute('SELECT * FROM transactions WHERE subject LIKE ?', [`%${text}%`]);
-      if (rows.length === 0) {
-        await ctx.reply('❌ لم يتم العثور على نتائج.');
-        return;
-      }
 
-      let message = `✅ تم العثور على ${rows.length} نتيجة:\n\n`;
-      rows.forEach((t, i) => {
-        message += `${i + 1}. **${t.sequential_number}**\n`;
-        message += `   📌 ${t.subject}\n`;
-        message += `   🏷️ ${t.transaction_type} | 🔔 ${t.status}\n\n`;
-      });
+    ctx.session = {};
+    if (!rows || rows.length === 0) return ctx.reply('لا توجد سجلات.', mainKeyboard);
 
-      await ctx.reply(message, { parse_mode: 'Markdown' });
-      ctx.session = {};
-    } catch (error) {
-      console.error('خطأ في البحث:', error);
-      await ctx.reply('❌ حدث خطأ في البحث.');
-    }
+    let msg = `📋 السجلات (${rows.length}):\n\n`;
+    rows.forEach((t, i) => {
+      msg += `${i + 1}. [${t.sequential_number}]\n   📌 ${t.subject}\n   🏷️ ${t.transaction_type} | 🔔 ${t.status}\n   📅 ${t.date}\n\n`;
+    });
+    if (msg.length > 4000) msg = msg.substring(0, 4000) + '\n\n... (استخدم التصدير لعرض الكل)';
+    return ctx.reply(msg, mainKeyboard);
   }
 });
 
-// معالج الأخطاء
+// ── معالج الأخطاء ──
 bot.catch((err, ctx) => {
-  console.error('❌ خطأ:', err);
-  ctx.reply('❌ حدث خطأ. حاول مرة أخرى.').catch(console.error);
+  console.error('Bot error:', err);
+  ctx.reply('❌ حدث خطأ. حاول مرة أخرى.').catch(() => {});
 });
 
-// بدء البوت
-async function start() {
-  try {
-    await initDB();
-    console.log('🚀 جاري بدء البوت...');
-    await bot.launch();
-    console.log('✅ البوت يعمل بنجاح!');
+// ── بدء البوت ──
+console.log('🚀 جاري بدء البوت...');
+bot.launch().then(() => {
+  console.log('✅ البوت يعمل بنجاح!');
+}).catch(err => {
+  console.error('❌ خطأ في بدء البوت:', err);
+});
 
-    process.once('SIGINT', () => bot.stop('SIGINT'));
-    process.once('SIGTERM', () => bot.stop('SIGTERM'));
-  } catch (error) {
-    console.error('❌ خطأ في بدء البوت:', error);
-    process.exit(1);
-  }
-}
-
-start();
+process.once('SIGINT', () => bot.stop('SIGINT'));
+process.once('SIGTERM', () => bot.stop('SIGTERM'));
